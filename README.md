@@ -1,4 +1,4 @@
-# ORIGIN · 独立世界模拟引擎（v3.1.0）
+# ORIGIN · 独立世界模拟引擎（v3.2.1）
 
 面向 SillyTavern（Android 手机/平板与桌面端）的独立 ES Module 世界模拟扩展（13 个 JS 模块）。
 
