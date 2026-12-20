@@ -1,0 +1,1114 @@
+import { getWorld, getSettings, saveWorld, snapshot, saveCheckpoint, restoreCheckpoint, findCheckpointForMessage, audit, recordRejectedDraft, normalizeWorld, uid, now, clone, fnv1a, isCharacterEntity, isOrgEntity, isLocationEntity, isResourceEntity, isPlayerEntity, isCoreEntity, selectActiveTargetNpcs } from './store.js';
+import { chatMessages, scanCharacters, selectRelevantLoreEntries, stripPromptNoise, compactJson } from './adapter.js';
+import { callModel } from './llm.js';
+import { isFieldLocked } from './cleanup.js';
+import { recordEntityKnowledge, recordWorldTruth, recordPlayerKnowledge, transferKnowledge, decayRumors, addCommitment, updateCommitmentStatus, updateRelationshipStanding } from './cognition.js';
+import { createWorkflowRun, runNode, finishWorkflowRun } from './workflow.js';
+import { syncDirectivesForTick, getBackendHintsForEntity, getBackendGlobalDirectives } from './director.js';
+
+export { scanWorld, parseSingleCharacter } from './profile-pipeline.js';
+export { cleanOutsideCurrentChat, setManualField, isFieldLocked, removeEntityById } from './cleanup.js';
+export { addCommitment, updateCommitmentStatus } from './cognition.js';
+export { addDirective, setDirectiveStatus, setDirectivePermanent, fadeOutDirective, isDirectiveFading, syncDirectivesForRound, syncRoundFromChat, getDirectiveRemaining, buildInjectedPromptPreview, detectDirectiveConflicts } from './director.js';
+export { resolveEntityIdentity, runDataHealthCheck } from './store.js';
+
+const clean = (v, max = 600) => String(v ?? '').trim().slice(0, max);
+
+const VALID_KINDS = ['character', 'organization', 'faction', 'nation', 'location', 'resource'];
+
+export const REASONING_MODULES = [
+  { key: 'people', label: '真实人物' },
+  { key: 'orgs', label: '势力与阵营' },
+  { key: 'plans', label: '计划与行动' },
+  { key: 'events', label: '事件与因果' },
+  { key: 'cognition', label: '认知与传闻' },
+];
+
+export function addEntity(name, kind = 'character', goal = '', extra = {}) {
+  const w = getWorld();
+  const safeName = clean(name, 100);
+  if (!safeName) throw Error('名称不能为空');
+  const safeKind = VALID_KINDS.includes(kind) ? kind : 'character';
+  const e = {
+    id: uid(safeKind === 'character' ? 'char' : safeKind),
+    name: safeName,
+    kind: safeKind,
+    status: 'active',
+    profile: extra.profile || (extra.description ? { description: clean(extra.description, 1000) } : {}),
+    state: {
+      goal: clean(goal, 300),
+      publicGoal: clean(extra.publicGoal ?? goal, 300),
+      privateGoal: clean(extra.privateGoal ?? '', 300),
+      doing: safeKind === 'character' ? '日常事务' : '持续运转',
+      mood: safeKind === 'character' ? '平静' : '稳定',
+      location: clean(extra.location || '未知', 120),
+      nextStep: '',
+      resources: Array.isArray(extra.resources) ? extra.resources : [],
+      lastMentionFloor: chatMessages().length ? chatMessages().length - 1 : 0,
+    },
+    knowledge: [],
+    relationships: [],
+    commitments: [],
+    plans: [],
+    timeline: [],
+    secrets: [],
+    manualLocks: {},
+    source: { type: 'manual' },
+    identity: {
+      tavernRole: 'manual_entry',
+      storyRole: clean(extra.storyRole || '未明确', 40),
+      worldRole: safeKind === 'character' ? 'individual' : safeKind,
+      realityStatus: 'confirmed',
+      isPlayer: false,
+      isProtagonist: false,
+      needsHumanConfirmation: false,
+      roleLabel: safeKind === 'character' ? '手动人物' : kindLabel(safeKind),
+    },
+    provenance: { created: 'manual', updated: now() },
+  };
+  w.entities.push(e);
+  audit(w, 'entity-created', `${kindLabel(safeKind)}：${e.name}`);
+  return saveWorld().then(() => e);
+}
+
+export function kindLabel(kind) {
+  return ({
+    character: '个人',
+    organization: '组织',
+    faction: '势力',
+    nation: '国家',
+    location: '地点',
+    resource: '资源',
+  })[kind] || '实体';
+}
+
+function recentMessages(limit = 8, perMsgMax = 1000) {
+  return chatMessages()
+    .filter(x => !x.hidden)
+    .slice(-limit)
+    .map(m => {
+      const t = stripPromptNoise(m.text || '');
+      return { id: m.id, role: m.role, name: m.name, text: t.length > perMsgMax ? `…${t.slice(-perMsgMax)}` : t };
+    });
+}
+
+/**
+ * Zero-Token precision reader for the ACTIVE character card's worldbook during World Overview.
+ * Reads ONLY entries matching recent chat + currently selected core character names, capped tightly
+ * so a huge 20-character worldbook never blows up token usage.
+ */
+function getRelevantWorldCardLore(w, targetNames = [], msgs = [], maxTotalChars = 2200) {
+  try {
+    const scope = scanCharacters();
+    const cards = scope?.cards || [];
+    if (!cards.length) return '';
+    const activeTitle = String(w?.meta?.activeWorldCard?.title || '').trim();
+    const matchedCards = activeTitle
+      ? cards.filter(c => String(c.name || '').trim() === activeTitle || activeTitle.includes(String(c.name || '').trim()))
+      : cards.slice(0, 1);
+    const chosen = matchedCards.length ? matchedCards.slice(0, 1) : cards.slice(0, 1);
+    const ctxText = msgs.map(m => `${m.name}: ${String(m.text || '').slice(-320)}`).join('\n');
+    const snippets = [];
+    for (const c of chosen) {
+      const entries = selectRelevantLoreEntries(c.worldbook?.entries || [], {
+        contextText: ctxText,
+        knownNames: (targetNames || []).filter(Boolean).slice(0, 16),
+        mode: 'context',
+        maxEntries: 8,
+        maxTotalChars: Math.max(800, Math.min(4000, Number(maxTotalChars) || 2200)),
+        perEntryMaxChars: 340,
+        broad: false,
+      });
+      for (const e of entries) {
+        snippets.push(`[${e.name || '词条'}] ${e.content}`);
+      }
+    }
+    return snippets.join('\n').slice(0, maxTotalChars);
+  } catch {
+    return '';
+  }
+}
+
+function isEntityInScene(e, msgs) {
+  if (e.kind !== 'character') return false;
+  const hay = msgs.map(m => `${m.name}\n${m.text}`).join('\n');
+  return hay.includes(e.name);
+}
+
+function compactEntityView(e, { includeSecrets = false, hints = [] } = {}) {
+  const ai = e.profile?.aiParsed || {};
+  return {
+    id: e.id,
+    name: e.name,
+    kind: e.kind,
+    identity: {
+      tavernRole: e.identity?.tavernRole,
+      storyRole: e.identity?.storyRole,
+      worldRole: e.identity?.worldRole,
+      isPlayer: Boolean(e.identity?.isPlayer),
+    },
+    core: ai.core?.oneLine || e.profile?.description?.slice(0, 280) || '',
+    traits: Array.isArray(ai.personality?.deepTraits) && ai.personality.deepTraits.length
+      ? ai.personality.deepTraits
+      : (ai.personality?.surfaceTraits || []),
+    values: ai.personality?.values || [],
+    goals: ai.current?.goals || [],
+    state: {
+      publicGoal: e.state?.publicGoal || e.state?.goal || '',
+      privateGoal: includeSecrets ? (e.state?.privateGoal || '') : '',
+      doing: e.state?.doing || '',
+      mood: e.state?.mood || '',
+      location: e.state?.location || '未知',
+      nextStep: e.state?.nextStep || '',
+      resources: e.state?.resources || [],
+    },
+    relationships: (e.relationships || []).slice(0, 6).map(r => ({ target: r.target, standing: r.standing })),
+    knownFacts: (e.knowledge || []).slice(-8).map(k => ({ fact: k.fact, certainty: k.certainty, source: k.source })),
+    ...(hints.length ? { subtleHints: hints } : {}),
+  };
+}
+
+function validateChannelUpdates(entities, data) {
+  if (!data || !Array.isArray(data.updates)) return [];
+  const byName = new Map(entities.map(e => [e.name, e]));
+  const safe = [];
+  for (const u of data.updates) {
+    const e = byName.get(u?.name);
+    if (!e || e.identity?.isPlayer) continue;
+    const state = {};
+    for (const k of ['publicGoal', 'privateGoal', 'doing', 'mood', 'location', 'nextStep']) {
+      if (typeof u.state?.[k] === 'string' && u.state[k].trim()) state[k] = clean(u.state[k], 300);
+    }
+    if (!state.publicGoal && typeof u.state?.goal === 'string' && u.state.goal.trim()) {
+      state.publicGoal = clean(u.state.goal, 300);
+    }
+    const plans = Array.isArray(u.plans)
+      ? u.plans.slice(0, 3).map(p => ({
+        title: clean(p.title, 120),
+        nextStep: clean(p.nextStep, 300),
+        status: ['active', 'blocked', 'completed', 'abandoned'].includes(p.status) ? p.status : 'active',
+        progress: Math.max(0, Math.min(100, Number(p.progress) || 0)),
+        visibility: p.visibility === 'public' ? 'public' : 'private',
+      })).filter(p => p.title)
+      : [];
+    const knowledge = Array.isArray(u.knowledge)
+      ? u.knowledge.slice(0, 5).map(k => ({
+        fact: clean(k.fact, 300),
+        source: clean(k.source, 120),
+        certainty: ['observed', 'told', 'inferred', 'rumor'].includes(k.certainty) ? k.certainty : 'inferred',
+      })).filter(k => k.fact)
+      : [];
+    const toldTo = Array.isArray(u.toldTo)
+      ? u.toldTo.slice(0, 3).map(t => ({ to: clean(t.to, 80), fact: clean(t.fact, 260) })).filter(t => t.to && t.fact)
+      : [];
+    const relationSignals = Array.isArray(u.relationSignals)
+      ? u.relationSignals.slice(0, 3).map(r => ({
+        target: clean(r.target, 80),
+        signal: ['hostile', 'betray', 'distrust', 'conflict', 'warm', 'trust', 'cooperate'].includes(r.signal) ? r.signal : '',
+        evidence: clean(r.evidence, 180),
+      })).filter(r => r.target && r.signal)
+      : [];
+    const commitments = Array.isArray(u.commitments)
+      ? u.commitments.slice(0, 3).map(c => ({
+        action: c.action === 'update' ? 'update' : 'create',
+        id: clean(c.id, 30),
+        partner: clean(c.partner, 80),
+        content: clean(c.content, 220),
+        status: ['active', 'fulfilled', 'broken', 'delayed', 'cancelled'].includes(c.status) ? c.status : 'active',
+        result: clean(c.result, 200),
+      }))
+      : [];
+
+    safe.push({
+      id: e.id,
+      name: e.name,
+      state,
+      plans,
+      knowledge,
+      toldTo,
+      relationSignals,
+      commitments,
+      eventNote: clean(u.event, 360),
+    });
+  }
+  return safe;
+}
+
+function processDelayedQueue(draft, nextTick, floor) {
+  const ready = [];
+  const remaining = [];
+  for (const d of draft.delayedQueue || []) {
+    if (Number(d.dueTick) <= nextTick) ready.push(d);
+    else remaining.push(d);
+  }
+  draft.delayedQueue = remaining;
+  for (const d of ready) {
+    draft.seq ||= { commitment: 0, event: 0, entity: 0 };
+    draft.seq.event += 1;
+    const ev = {
+      id: `E${draft.seq.event}`,
+      title: clean(d.title, 120),
+      description: clean(d.description, 500),
+      visibility: ['private', 'rumor', 'public'].includes(d.visibility) ? d.visibility : 'private',
+      narrativeLevel: d.visibility === 'public' ? 'inject' : 'db_only',
+      participants: Array.isArray(d.participants) ? d.participants : [],
+      participantIds: Array.isArray(d.participantIds) ? d.participantIds : [],
+      cause: clean(d.cause || `由前置事件 ${d.parentEventId || '未知'} 延迟触发`, 300),
+      parentEventId: d.parentEventId || null,
+      status: 'active',
+      at: now(),
+      tick: nextTick,
+      floor,
+      source: 'delayed-consequence',
+    };
+    draft.events.push(ev);
+    recordWorldTruth(draft, { fact: `${ev.title}：${ev.description}`, source: 'delayed-consequence', eventId: ev.id, floor, publicStatus: ev.visibility === 'public' ? 'public' : ev.visibility === 'rumor' ? 'rumor' : 'secret' });
+  }
+  return ready.length;
+}
+
+function replayManualLocksOntoDraft(w, draft) {
+  for (const live of w.entities) {
+    const de = draft.entities.find(x => x.id === live.id);
+    if (!de) continue;
+    if (live.manualLocks && Object.keys(live.manualLocks).length) {
+      de.manualLocks = clone(live.manualLocks);
+      for (const fp of Object.keys(live.manualLocks)) {
+        if (fp === 'name') de.name = live.name;
+        else if (fp === 'status') de.status = live.status;
+        else if (fp.startsWith('state.')) de.state[fp.slice(6)] = live.state?.[fp.slice(6)];
+        else if (fp.startsWith('identity.')) de.identity[fp.slice(9)] = live.identity?.[fp.slice(9)];
+      }
+    }
+  }
+}
+
+function applyEventProposals(draft, rawEvents, rawDelayed, nextTick, floor) {
+  const byName = new Map(draft.entities.map(e => [e.name, e.id]));
+  let addedEvents = 0;
+  for (const ev of (Array.isArray(rawEvents) ? rawEvents : []).slice(0, 8)) {
+    const title = clean(ev?.title, 120);
+    if (!title) continue;
+    if (draft.events.some(x => x.title === title && Math.abs((x.tick || 0) - nextTick) <= 1)) continue;
+    draft.seq ||= { commitment: 0, event: 0, entity: 0 };
+    draft.seq.event += 1;
+    const byId = new Map((draft.entities || []).map(e => [e.id, e]));
+    const resolvedIds = [];
+    const resolvedNames = [];
+    const pushParticipant = (id, name) => {
+      if (id && byId.has(id) && !resolvedIds.includes(id)) {
+        resolvedIds.push(id);
+        resolvedNames.push(byId.get(id).name);
+      } else if (!id && name && byName.has(name)) {
+        const mappedId = byName.get(name);
+        if (!resolvedIds.includes(mappedId)) {
+          resolvedIds.push(mappedId);
+          resolvedNames.push(byId.get(mappedId)?.name || name);
+        }
+      }
+    };
+    if (Array.isArray(ev.participantIds)) ev.participantIds.forEach(pid => pushParticipant(pid, null));
+    if (Array.isArray(ev.participants)) ev.participants.forEach(n => pushParticipant(null, n));
+    const visibility = ['private', 'rumor', 'public'].includes(ev.visibility) ? ev.visibility : 'private';
+    const narrativeLevel = ['db_only', 'delay', 'inject'].includes(ev.narrativeLevel)
+      ? ev.narrativeLevel
+      : (visibility === 'public' ? 'inject' : 'db_only');
+    const created = {
+      id: `E${draft.seq.event}`,
+      title,
+      description: clean(ev.description, 560),
+      visibility,
+      narrativeLevel,
+      participants: resolvedNames,
+      participantIds: resolvedIds,
+      cause: clean(ev.cause, 300),
+      status: 'active',
+      at: now(),
+      tick: nextTick,
+      floor,
+      source: 'model-proposal',
+    };
+    draft.events.push(created);
+    recordWorldTruth(draft, { fact: `${created.title}：${created.description}`, source: 'world-event', eventId: created.id, floor, publicStatus: visibility === 'public' ? 'public' : visibility === 'rumor' ? 'rumor' : 'secret' });
+    if (visibility === 'public' && narrativeLevel === 'inject') {
+      recordPlayerKnowledge(draft, { fact: `${created.title}：${created.description}`, source: '公开动态', certainty: 'observed', floor });
+    }
+    addedEvents += 1;
+  }
+
+  for (const dv of (Array.isArray(rawDelayed) ? rawDelayed : []).slice(0, 4)) {
+    const title = clean(dv?.title, 120);
+    if (!title) continue;
+    const delay = Math.max(1, Math.min(12, Number(dv.delayTicks) || 2));
+    draft.delayedQueue.push({
+      id: uid('delay'),
+      title,
+      description: clean(dv.description, 500),
+      visibility: ['private', 'rumor', 'public'].includes(dv.visibility) ? dv.visibility : 'private',
+      participants: (() => {
+        const byId = new Map((draft.entities || []).map(e => [e.id, e]));
+        const out = [];
+        if (Array.isArray(dv.participantIds)) dv.participantIds.forEach(pid => { if (byId.has(pid) && !out.includes(byId.get(pid).name)) out.push(byId.get(pid).name); });
+        if (Array.isArray(dv.participants)) dv.participants.forEach(n => { if (byName.has(n) && !out.includes(n)) out.push(n); });
+        return out;
+      })(),
+      participantIds: (() => {
+        const byId = new Map((draft.entities || []).map(e => [e.id, e]));
+        const out = [];
+        if (Array.isArray(dv.participantIds)) dv.participantIds.forEach(pid => { if (byId.has(pid) && !out.includes(pid)) out.push(pid); });
+        if (Array.isArray(dv.participants)) dv.participants.forEach(n => { const pid = byName.get(n); if (pid && !out.includes(pid)) out.push(pid); });
+        return out;
+      })(),
+      cause: clean(dv.cause, 300),
+      dueTick: nextTick + delay,
+      createdTick: nextTick,
+    });
+  }
+  return addedEvents;
+}
+
+/**
+ * Unified modular & joint reasoning engine (all using ONE configured API).
+ * modules: subset of ['people', 'orgs', 'plans', 'events', 'cognition'].
+ * Pass targetEntityId to reason about a single character/org independently.
+ */
+export async function reasonModules(modules = ['people', 'orgs', 'plans', 'events', 'cognition'], { force = false, joint = false, targetEntityId = null } = {}) {
+  const w = getWorld();
+  if (!w) throw Error('酒馆上下文不可用');
+  if (!w.entities.length && !modules.includes('events')) throw Error('请先扫描或添加人物/世界实体');
+
+  const validSet = new Set(REASONING_MODULES.map(m => m.key));
+  const selected = [...new Set((modules || []).filter(k => validSet.has(k)))];
+  if (!selected.length) throw Error('请至少选择一个要推理的模块');
+
+  const allMsgs = chatMessages();
+  const lastRaw = allMsgs.at(-1);
+  const floor = Math.max(0, allMsgs.length - 1);
+  const swipe = lastRaw?.swipe ?? 0;
+  const textHash = lastRaw?.textHash || fnv1a('');
+  const sig = `${floor}:${swipe}:${textHash}`;
+
+  const isFullJoint = joint && selected.length >= 4 && !targetEntityId;
+  if (isFullJoint && !force && w.lastProcessed === sig) {
+    return { skipped: true, reason: '本楼层/分支已共同推演过（如需重推请点击强制重推）' };
+  }
+
+  const labelMap = Object.fromEntries(REASONING_MODULES.map(m => [m.key, m.label]));
+  const runName = targetEntityId
+    ? `单独推理实体：${w.entities.find(e => e.id === targetEntityId)?.name || targetEntityId}`
+    : selected.length === 1
+      ? `单独推理：${labelMap[selected[0]]}`
+      : `共同推理（${selected.map(k => labelMap[k]).join(' + ')}）`;
+
+  const run = createWorkflowRun(w, runName, targetEntityId ? 'single-entity' : selected.length === 1 ? `single-${selected[0]}` : 'joint');
+  const settings = getSettings();
+  const qualityMode = settings.api?.qualityMode || 'balanced';
+  const preTick = w.tick;
+  const nextTick = preTick + (isFullJoint ? 1 : 0);
+  const draft = clone({ ...w, snapshots: [], checkpoints: [] });
+  syncDirectivesForTick(draft, nextTick);
+  const msgs = recentMessages(4, 650);
+  const msgsText = msgs.map(m => `${m.name}\n${m.text}`).join('\n');
+
+  const summaryParts = [];
+  const mergedUpdates = [];
+  const mergedEvents = [];
+  const mergedDelayed = [];
+  let plansUpdated = 0;
+  let commitmentsUpdated = 0;
+  let cognitionUpdated = 0;
+  let apiCalls = 0;
+  const skipNotes = [];
+
+  try {
+    // Module 1: People (or single character) — strictly exclude player protagonist & respect 核心角色范围!
+    let selectedCharIds = new Set();
+    let selectedCharNames = [];
+    if (selected.includes('people')) {
+      let candidates;
+      if (targetEntityId) {
+        candidates = draft.entities.filter(e => e.id === targetEntityId && isCharacterEntity(e) && e.status === 'active' && !isPlayerEntity(e, draft));
+      } else {
+        const picked = selectActiveTargetNpcs(draft, {
+          coreOnly: settings.tokenSaving?.coreOnlyWorld !== false,
+          fallbackRecentText: msgsText,
+          maxFallback: settings.tokenSaving?.maxAutoFallbackChars || 4,
+        });
+        candidates = picked.list;
+        if (picked.totalActive > picked.list.length) {
+          skipNotes.push(
+            picked.mode === 'core'
+              ? `省 Token：仅推演已勾选的 ${picked.list.length}/${picked.totalActive} 名核心角色`
+              : `省 Token：未指定核心角色，自动优先推演 ${picked.list.length}/${picked.totalActive} 名在场/前排角色`
+          );
+        }
+      }
+      selectedCharIds = new Set(candidates.map(e => e.id));
+      selectedCharNames = candidates.map(e => e.name).filter(Boolean);
+      const relevantWorldLore = getRelevantWorldCardLore(draft, selectedCharNames, msgs, settings.tokenSaving?.worldLoreMaxChars || 2200);
+
+      if (candidates.length) {
+        const inScene = candidates.filter(e => isEntityInScene(e, msgs));
+        const offScreen = candidates.filter(e => !isEntityInScene(e, msgs));
+
+        if (inScene.length) {
+          const resA = await runNode(run, 'people-in-scene', '人物通道A（在场）', async () => {
+            const sys = `你是 ORIGIN 的「在场人物自主行动推理引擎」。只输出单个 JSON 对象。
+核心原则：
+1. 仅更新 roster 中已登记的非玩家 NPC；绝对不得替玩家（<user>/主角）行动或决定玩家的成败结果。
+2. 时间推进与反停滞：结合 worldTime（worldTick、chatRound）与每个角色的 stagnantTicks 合理推断事情的进展。当角色已经做同一件事 >=1 轮（尤其带 stagnationAlert 时），必须推进到下一步、完成、受阻、换地方或转向新目标，禁止反复原地打卡！
+3. 自主意志与导演影响：角色要主动围绕自己的 publicGoal/privateGoal 做决策，并认真响应绑定在自己身上的 hints（含平滑淡出阶段）以及 globalDirectives（剧情伏笔/氛围）。角色有独立立场，完全可以做出对玩家不利、疏远、防备、竞争或自私的决定！
+4. 认知与关系严谨：knowledge 必须写明 source 与 certainty（推断/猜测不可标 observed，请用 inferred 或 rumor）；关系变化只报客观信号 relationSignals(hostile|betray|distrust|conflict|warm|trust|cooperate)。
+格式：{"summary":"","updates":[{"name":"","state":{"publicGoal":"","privateGoal":"","doing":"","mood":"","location":"","nextStep":""},"plans":[{"title":"","nextStep":"","status":"active|blocked|completed|abandoned","progress":0,"visibility":"private|public"}],"knowledge":[{"fact":"","source":"","certainty":"observed|told|inferred|rumor"}],"toldTo":[{"to":"","fact":""}],"relationSignals":[{"target":"","signal":"","evidence":""}],"commitments":[{"action":"create|update","id":"","partner":"","content":"","status":"active|fulfilled|broken|delayed|cancelled","result":""}],"event":""}],"events":[],"delayedEvents":[]}`;
+            apiCalls += 1;
+            const out = await callModel('sim-in-scene', [
+              { role: 'system', content: sys },
+              { role: 'user', content: compactJson({ channel: 'in_scene', worldTime: { worldTick: preTick, chatRound: Number(draft.chatRound) || 0 }, globalDirectives: getBackendGlobalDirectives(draft), entities: inScene.map(e => compactEntityView(e, { includeSecrets: true, hints: getBackendHintsForEntity(draft, e.id) })), relevantWorldLore: relevantWorldLore || undefined, activeCommitments: draft.commitments.filter(c => c.status === 'active').slice(0, 6), recentChat: msgs }) },
+            ], { target: 'people-A' });
+            return { ...out, __summary: `在场 ${inScene.length} 人，提案 ${out.updates?.length || 0} 条` };
+          }, `在场人物：${inScene.map(e => e.name).join('、')}`);
+          mergedUpdates.push(...validateChannelUpdates(inScene, resA));
+          if (selected.includes('events')) {
+            mergedEvents.push(...(Array.isArray(resA.events) ? resA.events.slice(0, 4) : []));
+            mergedDelayed.push(...(Array.isArray(resA.delayedEvents) ? resA.delayedEvents.slice(0, 3) : []));
+          }
+          if (resA.summary) summaryParts.push(clean(resA.summary, 240));
+        }
+
+        if (offScreen.length) {
+          const resB = await runNode(run, 'people-offscreen', '人物通道B（纯幕后隔离）', async () => {
+            const sys = `你是 ORIGIN 的「纯幕后人物自主推理引擎」。你看不到玩家当前对话正文，只能依据世界时间、人物自身目的、性格、关系、hints 与 globalDirectives 独立演进。
+规则：结合 worldTime 与 stagnantTicks 推动事情合理进展（禁止无限重复同一动作毫无推进）；允许角色采取对玩家不利、试探、隐藏、交易或转移位置等自主行动；只输出单个 JSON 对象，格式与在场通道一致。`;
+            apiCalls += 1;
+            const out = await callModel('sim-offscreen-people', [
+              { role: 'system', content: sys },
+              { role: 'user', content: compactJson({ channel: 'offscreen_isolated', worldTime: { worldTick: preTick, chatRound: Number(draft.chatRound) || 0 }, globalDirectives: getBackendGlobalDirectives(draft), entities: offScreen.map(e => compactEntityView(e, { includeSecrets: true, hints: getBackendHintsForEntity(draft, e.id) })), relevantWorldLore: relevantWorldLore || undefined, recentPublicEvents: draft.events.filter(ev => ev.visibility !== 'private').slice(-3).map(ev => ({ id: ev.id, title: ev.title, description: ev.description })) }) },
+            ], { target: 'people-B' });
+            return { ...out, __summary: `幕后 ${offScreen.length} 人，提案 ${out.updates?.length || 0} 条` };
+          }, `离场人物：${offScreen.map(e => e.name).join('、')}（未传入正文）`);
+          mergedUpdates.push(...validateChannelUpdates(offScreen, resB));
+          if (selected.includes('events')) {
+            mergedEvents.push(...(Array.isArray(resB.events) ? resB.events.slice(0, 4) : []));
+            mergedDelayed.push(...(Array.isArray(resB.delayedEvents) ? resB.delayedEvents.slice(0, 3) : []));
+          }
+          if (resB.summary) summaryParts.push(clean(resB.summary, 240));
+        }
+      }
+    }
+
+    // Module 2: Organizations, factions, nations ONLY (locations & resources are non-sentient static assets)
+    // Supports either a single target org (targetEntityId) or all active influential orgs.
+    if (selected.includes('orgs')) {
+      let orgs = draft.entities.filter(e => isOrgEntity(e) && e.status === 'active' && (!targetEntityId || e.id === targetEntityId));
+      if (!orgs.length && !targetEntityId && selected.length === 1) {
+        try {
+          apiCalls += 1;
+          const ex = await extractOrgsFromWorld();
+          if (ex.added > 0) {
+            const newlyAdded = getWorld().entities.filter(e => !isCharacterEntity(e) && !draft.entities.some(d => d.id === e.id));
+            draft.entities.push(...clone(newlyAdded));
+            orgs = draft.entities.filter(e => isOrgEntity(e) && e.status === 'active');
+            summaryParts.push(`自动提取组织 ${ex.orgsAdded} / 地点 ${ex.locsAdded} / 资源 ${ex.resAdded}`);
+          }
+        } catch (exErr) {
+          skipNotes.push(`自动提取组织失败：${clean(exErr.message, 80)}`);
+        }
+      }
+      if (orgs.length) {
+        const orgNodeTitle = targetEntityId ? `势力「${orgs[0].name}」单独推演（幕后隔离）` : '势力与阵营全部推演（幕后隔离）';
+        const resO = await runNode(run, 'orgs-isolated', orgNodeTitle, async () => {
+          const sys = `你是 ORIGIN 的「宏观组织与势力推理引擎」。你看不到玩家当前对话正文，只按各组织/势力/国家自身利益与外部态势独立演进（不含静态地点与物品），允许停滞、失败、博弈或日常运转。只返回 JSON：{"summary":"","updates":[{"name":"","state":{"publicGoal":"","privateGoal":"","doing":"","mood":"","location":"","nextStep":""},"event":""}],"events":[{"title":"","description":"","visibility":"private|rumor|public","narrativeLevel":"db_only|delay|inject","participants":[],"cause":""}],"delayedEvents":[{"title":"","description":"","visibility":"private|rumor|public","delayTicks":2,"participants":[],"cause":""}]}`;
+          apiCalls += 1;
+          const out = await callModel('sim-orgs', [
+            { role: 'system', content: sys },
+            { role: 'user', content: compactJson({ channel: 'orgs_isolated', worldTick: preTick, entities: orgs.map(e => compactEntityView(e, { includeSecrets: true })), recentPublicEvents: draft.events.filter(ev => ev.visibility !== 'private').slice(-6).map(ev => ({ id: ev.id, title: ev.title, description: ev.description })) }) },
+          ], { target: 'orgs' });
+          return { ...out, __summary: `推演 ${orgs.length} 个组织/实体，更新 ${out.updates?.length || 0} 条` };
+        }, `组织/宏观实体：${orgs.map(e => e.name).join('、')}`);
+        mergedUpdates.push(...validateChannelUpdates(orgs, resO));
+        if (selected.includes('events')) {
+          mergedEvents.push(...(Array.isArray(resO.events) ? resO.events.slice(0, 4) : []));
+          mergedDelayed.push(...(Array.isArray(resO.delayedEvents) ? resO.delayedEvents.slice(0, 3) : []));
+        }
+        if (resO.summary) summaryParts.push(clean(resO.summary, 240));
+      } else {
+        skipNotes.push('组织与势力：暂未在世界书或角色卡中识别到组织/势力实体，可手动点击「新增实体」');
+      }
+    }
+
+    // Module 3: Plans & Commitments dedicated reasoning
+    if (selected.includes('plans') && !targetEntityId) {
+      const openPlans = draft.plans.filter(p => p.status === 'active' || p.status === 'blocked');
+      const activeComms = draft.commitments.filter(c => c.status === 'active');
+      if (openPlans.length || activeComms.length || draft.entities.some(e => e.status === 'active')) {
+        const resP = await runNode(run, 'plans-commitments', '计划进度与承诺台账推理', async () => {
+          const sys = `你是 ORIGIN 的「计划与承诺推理引擎」。推进现有计划的合理进度（可停滞、受阻、调整、失败，不得无依据直接拉满）、核查进行中的承诺是否履行/延期/违约，并在确实符合角色目标时提出少量新计划（不强凑）。只输出 JSON：{"summary":"","planUpdates":[{"id":"","status":"active|blocked|completed|abandoned","progress":0,"nextStep":"","reason":""}],"newPlans":[{"owner":"","title":"","nextStep":"","visibility":"private|public"}],"commitmentUpdates":[{"id":"","status":"active|fulfilled|broken|delayed|cancelled","result":""}]}`;
+          apiCalls += 1;
+          const out = await callModel('sim-plans', [
+            { role: 'system', content: sys },
+            { role: 'user', content: compactJson({ worldTick: preTick, plans: openPlans.slice(0, 12), commitments: activeComms.slice(0, 10), activeEntities: draft.entities.filter(e => e.status === 'active' && (!selectedCharIds.size || isOrgEntity(e) || selectedCharIds.has(e.id))).slice(0, 10).map(e => ({ name: e.name, kind: e.kind, doing: e.state?.doing, publicGoal: e.state?.publicGoal })) }) },
+          ], { target: 'plans' });
+          return { ...out, __summary: `计划调整 ${out.planUpdates?.length || 0} / 新增 ${out.newPlans?.length || 0} / 承诺更新 ${out.commitmentUpdates?.length || 0}` };
+        }, `未结计划 ${openPlans.length} 项，活跃承诺 ${activeComms.length} 项`);
+
+        for (const pu of Array.isArray(resP.planUpdates) ? resP.planUpdates : []) {
+          const p = draft.plans.find(x => x.id === pu.id);
+          if (!p) continue;
+          if (['active', 'blocked', 'completed', 'abandoned'].includes(pu.status)) p.status = pu.status;
+          if (typeof pu.progress === 'number') p.progress = Math.max(0, Math.min(100, pu.progress));
+          if (typeof pu.nextStep === 'string' && pu.nextStep.trim()) p.nextStep = clean(pu.nextStep, 260);
+          p.history ||= [];
+          if (pu.reason) p.history.push({ at: now(), tick: nextTick, note: clean(pu.reason, 180) });
+          p.updatedAt = now();
+          plansUpdated += 1;
+        }
+        for (const np of Array.isArray(resP.newPlans) ? resP.newPlans.slice(0, 4) : []) {
+          const owner = draft.entities.find(e => e.name === np.owner);
+          if (!owner || !np.title) continue;
+          if (draft.plans.some(x => x.ownerId === owner.id && x.title === np.title && x.status === 'active')) continue;
+          draft.plans.push({ id: uid('plan'), ownerId: owner.id, owner: owner.name, title: clean(np.title, 120), nextStep: clean(np.nextStep, 260), status: 'active', progress: 0, visibility: np.visibility === 'public' ? 'public' : 'private', createdAt: now(), history: [] });
+          plansUpdated += 1;
+        }
+        for (const cu of Array.isArray(resP.commitmentUpdates) ? resP.commitmentUpdates : []) {
+          try { updateCommitmentStatus(draft, cu.id, cu.status, cu.result || ''); commitmentsUpdated += 1; } catch { /* ignore */ }
+        }
+        if (resP.summary) summaryParts.push(clean(resP.summary, 240));
+      }
+    }
+
+    // Module 4: Events & causal chain dedicated reasoning
+    if (selected.includes('events') && !targetEntityId) {
+      const resE = await runNode(run, 'events-causal', '事件因果链与延迟后果推理', async () => {
+        const sys = `你是 ORIGIN 的「事件与因果推理引擎」。基于现有世界状态、近期事件与未结计划，判断是否会产生符合因果的后续事件或延迟后果（普通日常可返回空数组，严禁强行制造冲突）。必须标注 visibility(private|rumor|public) 与 narrativeLevel(db_only|delay|inject)。只输出 JSON：{"summary":"","events":[{"title":"","description":"","visibility":"private|rumor|public","narrativeLevel":"db_only|delay|inject","participants":[],"cause":""}],"delayedEvents":[{"title":"","description":"","visibility":"private|rumor|public","delayTicks":2,"participants":[],"cause":""}]}`;
+        apiCalls += 1;
+        const out = await callModel('sim-events', [
+          { role: 'system', content: sys },
+          { role: 'user', content: JSON.stringify({ worldTick: preTick, recentEvents: draft.events.slice(-8), openPlans: draft.plans.filter(p => p.status === 'active').slice(0, 12), activeEntities: draft.entities.filter(e => e.status === 'active').map(e => ({ name: e.name, kind: e.kind, doing: e.state?.doing, location: e.state?.location })) }) },
+        ], { target: 'events' });
+        return { ...out, __summary: `新增事件 ${out.events?.length || 0} / 延迟后果 ${out.delayedEvents?.length || 0}` };
+      }, `基于近期 ${draft.events.slice(-8).length} 个事件推理`);
+      mergedEvents.push(...(Array.isArray(resE.events) ? resE.events.slice(0, 5) : []));
+      mergedDelayed.push(...(Array.isArray(resE.delayedEvents) ? resE.delayedEvents.slice(0, 3) : []));
+      if (resE.summary) summaryParts.push(clean(resE.summary, 240));
+    }
+
+    // Module 5: Cognition & rumor propagation reasoning
+    if (selected.includes('cognition') && !targetEntityId) {
+      const activeChars = draft.entities.filter(e => e.kind === 'character' && e.status === 'active');
+      const rumorOrPublicEvents = draft.events.filter(e => e.visibility === 'public' || e.visibility === 'rumor').slice(-8);
+      const recentInteractions = (draft.interactions || []).slice(-8).map(ix => ({ participants: ix.participants, description: ix.description }));
+      const shareableKnowledge = activeChars.flatMap(e => (e.knowledge || []).slice(-4).map(k => ({ holder: e.name, fact: k.fact, certainty: k.certainty }))).slice(0, 16);
+      const hasCogInput = rumorOrPublicEvents.length || recentInteractions.length || shareableKnowledge.length;
+      if (!activeChars.length) {
+        skipNotes.push('认知与传闻：当前没有活跃人物');
+      } else if (!hasCogInput) {
+        skipNotes.push('认知与传闻：当前暂无公开/传闻事件、互动记录或可传播认知，请先推进「事件与因果」或「真实人物」');
+      } else {
+        const resC = await runNode(run, 'cognition-rumor', '认知边界与传闻扩散推理', async () => {
+          const sys = `你是 ORIGIN 的「认知与传闻推理引擎」。严禁全知泄露：只有公开/传闻事件、近期互动或已有认知间的合理接触，才可能让信息传播。区分 observed|told|inferred|rumor。只输出 JSON：{"summary":"","propagations":[{"receiver":"","fact":"","source":"","certainty":"told|inferred|rumor"}],"playerVisible":[{"fact":"","source":"","certainty":"observed|rumor"}]}`;
+          apiCalls += 1;
+          const out = await callModel('sim-cognition', [
+            { role: 'system', content: sys },
+            { role: 'user', content: JSON.stringify({ worldTick: preTick, rumorOrPublicEvents, recentInteractions, shareableKnowledge, characters: activeChars.map(e => ({ name: e.name, location: e.state?.location, knownCount: e.knowledge?.length || 0 })) }) },
+          ], { target: 'cognition' });
+          return { ...out, __summary: `传闻/信息扩散 ${out.propagations?.length || 0} 条` };
+        }, `分析 ${activeChars.length} 名活跃人物的认知扩散`);
+
+        for (const prop of Array.isArray(resC.propagations) ? resC.propagations.slice(0, 10) : []) {
+          const recv = draft.entities.find(e => isCharacterEntity(e) && e.name === prop.receiver);
+          if (!recv || !prop.fact) continue;
+          if (recordEntityKnowledge(recv, { fact: prop.fact, source: prop.source || '传闻', certainty: prop.certainty || 'rumor', floor })) {
+            cognitionUpdated += 1;
+          }
+        }
+        for (const pv of Array.isArray(resC.playerVisible) ? resC.playerVisible.slice(0, 5) : []) {
+          if (pv.fact && recordPlayerKnowledge(draft, { fact: pv.fact, source: pv.source || '公开传闻', certainty: pv.certainty || 'rumor', floor })) {
+            cognitionUpdated += 1;
+          }
+        }
+        if (resC.summary) summaryParts.push(clean(resC.summary, 240));
+      }
+    }
+
+    // If NO selected module had actionable input (0 API calls), skip cleanly without bumping tick or faking success!
+    if (apiCalls === 0) {
+      const reason = skipNotes.join('；') || '当前所选模块没有可推理的数据，未消耗 Token。';
+      finishWorkflowRun(run, 'skipped', reason);
+      await saveWorld().catch(() => {});
+      return {
+        skipped: true,
+        apiCalls: 0,
+        skipNotes,
+        reason,
+        tick: w.tick,
+        modules: selected,
+        joint: selected.length > 1,
+        updated: 0,
+        plans: 0,
+        commitments: 0,
+        events: 0,
+        cognition: 0,
+      };
+    }
+
+    // Optional Critic review (for joint mode or multi-module mode when qualityMode !== 'fast')
+    // Uses granular filtering & certainty downgrade instead of discarding the entire run for 1 bad item.
+    if (qualityMode !== 'fast' && selected.length >= 2 && (mergedUpdates.length || mergedEvents.length)) {
+      const review = await runNode(run, 'logic-review', '跨模块逻辑与认知审查', async () => {
+        const sys = `你是 ORIGIN 的独立逻辑审查器。检查跨模块提案是否越界全知（如把推断标为 observed）、无因果冲突或替玩家决定结果/过度以玩家为中心。
+请优先使用“局部降级/局部剔除”而不是全盘打回：
+- 若仅某条认知把推断/猜测错标为 observed，放入 downgradeKnowledge 改为 rumor 或 inferred；
+- 若仅某个角色更新替玩家强行决定结果或严重越界，放入 droppedUpdates；
+- 若仅某个事件因果冲突，放入 droppedEvents；
+- 只有全部内容都严重崩坏、完全不可挽救时，才把 approved 设为 false。
+只返回单个合法 JSON：
+{"approved":true,"reason":"简述","droppedEvents":[],"droppedUpdates":[],"downgradeKnowledge":[{"name":"","factMatch":"","toCertainty":"rumor|inferred"}]}`;
+        const out = await callModel('logic-review', [
+          { role: 'system', content: sys },
+          { role: 'user', content: JSON.stringify({ modules: selected, updates: mergedUpdates.map(u => ({ name: u.name, state: u.state, knowledge: u.knowledge })), events: mergedEvents.map(e => ({ title: e.title, visibility: e.visibility, cause: e.cause })) }) },
+        ], { temperature: 0.2, target: 'critic' });
+        const hasGranularFixes = (Array.isArray(out.droppedEvents) && out.droppedEvents.length)
+          || (Array.isArray(out.droppedUpdates) && out.droppedUpdates.length)
+          || (Array.isArray(out.downgradeKnowledge) && out.downgradeKnowledge.length);
+        if (out.approved === false && !hasGranularFixes) {
+          recordRejectedDraft(w, { task: 'logic-review', reason: out.reason || '未通过审查', parsed: { modules: selected } });
+          return {
+            approved: false,
+            softRejected: true,
+            reason: clean(out.reason || '未提供原因', 240),
+            droppedEvents: [],
+            droppedUpdates: [],
+            downgradeKnowledge: [],
+            __summary: `审查拦截：${clean(out.reason || '建议重试', 120)}`,
+          };
+        }
+        return { ...out, __summary: `${out.approved === false ? '局部剔除后放行' : '通过'}：${clean(out.reason || 'OK', 120)}` };
+      }, `审查 ${mergedUpdates.length} 条更新 / ${mergedEvents.length} 个事件`);
+
+      if (review.softRejected) {
+        recordRejectedDraft(w, { task: 'logic-review', reason: review.reason, parsed: { modules: selected, updateCount: mergedUpdates.length, eventCount: mergedEvents.length } });
+        throw Error(`逻辑审查未通过（已记录到诊断与日志，未写入错误状态）：${review.reason}。可重试推进，或在「模型工作流」将推演质量切为「快速」跳过审查。`);
+      }
+
+      let fixedCount = 0;
+      if (Array.isArray(review.downgradeKnowledge) && review.downgradeKnowledge.length) {
+        for (const dg of review.downgradeKnowledge) {
+          const targetName = clean(dg?.name, 60);
+          const match = clean(dg?.factMatch, 60);
+          const toCert = dg?.toCertainty === 'inferred' ? 'inferred' : 'rumor';
+          const u = mergedUpdates.find(x => x.name === targetName);
+          if (!u || !Array.isArray(u.knowledge)) continue;
+          for (const k of u.knowledge) {
+            if (!match || String(k.fact || '').includes(match) || k.certainty === 'observed') {
+              k.certainty = toCert;
+              fixedCount += 1;
+            }
+          }
+        }
+      }
+      if (Array.isArray(review.droppedUpdates) && review.droppedUpdates.length) {
+        const dropUpdSet = new Set(review.droppedUpdates.map(x => clean(x, 60)));
+        for (let i = mergedUpdates.length - 1; i >= 0; i--) {
+          if (dropUpdSet.has(mergedUpdates[i].name)) {
+            mergedUpdates.splice(i, 1);
+            fixedCount += 1;
+          }
+        }
+      }
+      if (Array.isArray(review.droppedEvents) && review.droppedEvents.length) {
+        const dropSet = new Set(review.droppedEvents);
+        for (let i = mergedEvents.length - 1; i >= 0; i--) {
+          if (dropSet.has(mergedEvents[i].title)) {
+            mergedEvents.splice(i, 1);
+            fixedCount += 1;
+          }
+        }
+      }
+      if (fixedCount > 0) {
+        summaryParts.push(`审查自动修正/剔除 ${fixedCount} 项`);
+        audit(w, 'logic-review-fix', `局部修正/剔除 ${fixedCount} 项：${clean(review.reason || '', 120)}`);
+      }
+    }
+
+    // Commit phase with manual-lock replay
+    await runNode(run, 'commit', '因果落盘与手动锁重放', async () => {
+      const liveMap = new Map(w.entities.map(e => [e.id, e]));
+      for (const u of mergedUpdates) {
+        const e = draft.entities.find(x => x.id === u.id);
+        const live = liveMap.get(u.id);
+        if (!e || (live && live.status !== 'active')) continue;
+        const prevDoing = e.state?.doing || '';
+        const prevNext = e.state?.nextStep || '';
+        const prevLoc = e.state?.location || '';
+        for (const [k, v] of Object.entries(u.state)) {
+          if (live && isFieldLocked(live, `state.${k}`)) continue;
+          e.state[k] = v;
+        }
+        const changedActivity = e.state?.doing !== prevDoing || e.state?.nextStep !== prevNext;
+        const changedLocation = Boolean(prevLoc && e.state?.location && e.state.location !== prevLoc);
+        if (changedActivity || changedLocation) {
+          // Record trajectory before overwriting so downstream prompts know where the NPC just came from.
+          e.lastState = { location: prevLoc, doing: prevDoing, tick: preTick };
+          e.stagnantTicks = 0;
+        } else {
+          e.stagnantTicks = (Number(e.stagnantTicks) || 0) + 1;
+        }
+        e.state.goal = e.state.publicGoal || e.state.goal;
+        for (const p of u.plans) {
+          const old = draft.plans.find(x => x.ownerId === e.id && x.title === p.title && !['completed', 'abandoned'].includes(x.status));
+          if (old) { old.nextStep = p.nextStep; old.status = p.status; old.progress = p.progress; old.updatedAt = now(); }
+          else draft.plans.push({ id: uid('plan'), ownerId: e.id, owner: e.name, ...p, createdAt: now(), history: [] });
+          plansUpdated += 1;
+        }
+        for (const k of u.knowledge) if (recordEntityKnowledge(e, { ...k, floor })) cognitionUpdated += 1;
+        for (const t of u.toldTo) {
+          const target = draft.entities.find(x => x.name === t.to);
+          if (target && transferKnowledge(e, target, t.fact, floor)) cognitionUpdated += 1;
+        }
+        for (const rs of u.relationSignals) {
+          const target = draft.entities.find(x => x.name === rs.target);
+          updateRelationshipStanding(e, target?.id || null, rs.target, rs.signal, rs.evidence);
+        }
+        for (const c of u.commitments) {
+          if (c.action === 'update' && c.id) { try { updateCommitmentStatus(draft, c.id, c.status, c.result); commitmentsUpdated += 1; } catch {} }
+          else if (c.content) {
+            const partner = draft.entities.find(x => x.name === c.partner);
+            addCommitment(draft, { ownerId: e.id, ownerName: e.name, partnerId: partner?.id || null, partnerName: c.partner, content: c.content, floor });
+            commitmentsUpdated += 1;
+          }
+        }
+        if (u.eventNote) {
+          e.timeline ||= [];
+          e.timeline.push({ tick: nextTick, floor, note: u.eventNote, at: now() });
+          if (e.timeline.length > 40) e.timeline = e.timeline.slice(-40);
+          draft.interactions.push({ id: uid('int'), at: now(), participantIds: [e.id], participants: [e.name], description: u.eventNote, source: 'model-inference', certainty: 'inferred' });
+        }
+        e.provenance.updated = now();
+      }
+
+      const addedEvents = applyEventProposals(draft, mergedEvents, mergedDelayed, nextTick, floor);
+      const firedDelayed = selected.includes('events') ? processDelayedQueue(draft, nextTick, floor) : 0;
+      const decayedRumors = selected.includes('cognition') ? decayRumors(draft, floor) : 0;
+
+      replayManualLocksOntoDraft(w, draft);
+      snapshot(w, `${runName} 前`);
+      draft.snapshots = w.snapshots;
+      draft.checkpoints = w.checkpoints;
+      draft.workflowRuns = w.workflowRuns;
+      draft.rejectedDrafts = w.rejectedDrafts;
+      draft.tombstones = w.tombstones;
+      draft.tick = nextTick;
+      if (isFullJoint) draft.lastProcessed = sig;
+      // Preserve concurrent/user-owned fields from live `w` so world reasoning never clobbers NPC backstage or guides
+      const liveTheater = w.npcTheaterLogs;
+      const liveTheaterArchive = w.npcTheaterArchive;
+      const liveGuide = w.npcBackstageGuide;
+      const liveGuides = w.npcBackstageGuides;
+      const liveDirectives = Array.isArray(w.directives) ? [...w.directives] : [];
+      const liveEntityById = new Map((w.entities || []).map(e => [e.id, e]));
+      const liveApiStats = w.meta?.lastApiStats ? { ...w.meta.lastApiStats } : null;
+      const liveSnaps = w.snapshots;
+      const liveCps = w.checkpoints;
+      Object.assign(w, draft);
+      // Merge live manual entity edits made while world simulation was running
+      for (const de of w.entities || []) {
+        const le = liveEntityById.get(de.id);
+        if (!le) continue;
+        const lEdit = String(le.provenance?.manualEditedAt || '');
+        const dEdit = String(de.provenance?.manualEditedAt || '');
+        if (lEdit && lEdit > dEdit) {
+          if (le.manualLocks) de.manualLocks = { ...(de.manualLocks || {}), ...le.manualLocks };
+          if (le.state && de.state) de.state = { ...de.state, ...le.state };
+          if (le.status) de.status = le.status;
+          if (typeof le.isCore === 'boolean') de.isCore = le.isCore;
+          if (le.importance) de.importance = le.importance;
+          de.provenance = { ...(de.provenance || {}), manualEditedAt: lEdit };
+        }
+      }
+      if (liveApiStats && w.meta) {
+        const dCalls = Number(w.meta.lastApiStats?.calls || 0);
+        if (dCalls < Number(liveApiStats.calls || 0)) w.meta.lastApiStats = liveApiStats;
+      }
+      if (Array.isArray(liveTheater)) w.npcTheaterLogs = liveTheater;
+      if (Array.isArray(liveTheaterArchive)) w.npcTheaterArchive = liveTheaterArchive;
+      if (liveGuide !== undefined) w.npcBackstageGuide = liveGuide;
+      if (liveGuides && typeof liveGuides === 'object') w.npcBackstageGuides = liveGuides;
+      if (Array.isArray(liveSnaps)) w.snapshots = liveSnaps;
+      if (Array.isArray(liveCps)) w.checkpoints = liveCps;
+      // Preserve any director hints added or updated while world simulation was in flight
+      if (liveDirectives.length) {
+        w.directives ||= [];
+        const byId = new Map(w.directives.map(d => [d.id, d]));
+        for (const ld of liveDirectives) {
+          const dd = byId.get(ld.id);
+          if (!dd) w.directives.push(ld);
+          else if ((ld.updatedAt || ld.createdAt || '') > (dd.updatedAt || dd.createdAt || '')) Object.assign(dd, ld);
+        }
+      }
+      // Enforce runtime array caps so saves never bloat between reloads
+      if (Array.isArray(w.events) && w.events.length > 120) w.events = w.events.slice(-120);
+      if (Array.isArray(w.interactions) && w.interactions.length > 120) w.interactions = w.interactions.slice(-120);
+      if (Array.isArray(w.rumors) && w.rumors.length > 60) w.rumors = w.rumors.slice(-60);
+      if (w.knowledge) {
+        if (Array.isArray(w.knowledge.world) && w.knowledge.world.length > 120) w.knowledge.world = w.knowledge.world.slice(-120);
+        if (Array.isArray(w.knowledge.player) && w.knowledge.player.length > 120) w.knowledge.player = w.knowledge.player.slice(-120);
+      }
+      for (const e of w.entities || []) {
+        if (Array.isArray(e.knowledge) && e.knowledge.length > 60) e.knowledge = e.knowledge.slice(-60);
+      }
+      saveCheckpoint(w, { floor, swipe, textHash, reason: `${runName} 后` });
+      if (isFullJoint) {
+        w.swipeCache ||= [];
+        w.swipeCache = w.swipeCache.filter(x => !(x.floor === floor && x.swipe === swipe && x.textHash === textHash));
+        w.swipeCache.push({ floor, swipe, textHash, tick: w.tick, summary: summaryParts.join('；'), at: now() });
+        if (w.swipeCache.length > 18) w.swipeCache = w.swipeCache.slice(-18);
+      }
+      return { addedEvents, firedDelayed, decayedRumors, __summary: `更新 ${mergedUpdates.length} / 计划 ${plansUpdated} / 承诺 ${commitmentsUpdated} / 事件 ${addedEvents} / 认知 ${cognitionUpdated}` };
+    }, `写入 tick ${nextTick}`);
+
+    audit(w, isFullJoint ? 'world-simulation' : 'module-reasoning', `${runName} 完成`);
+    finishWorkflowRun(run, 'completed', `${runName} 完成`);
+    await saveWorld();
+    return {
+      tick: w.tick,
+      apiCalls,
+      skipNotes,
+      modules: selected,
+      joint: selected.length > 1,
+      updated: mergedUpdates.length,
+      plans: plansUpdated,
+      commitments: commitmentsUpdated,
+      events: mergedEvents.length,
+      cognition: cognitionUpdated,
+      summary: summaryParts.join('；'),
+    };
+  } catch (e) {
+    if (run.status === 'running') finishWorkflowRun(run, 'failed', e.message);
+    await saveWorld().catch(() => {});
+    throw e;
+  }
+}
+
+
+/**
+ * Extract real world-level entities (organizations, factions, sects, nations, key locations & resources)
+ * directly from the active character card, embedded worldbook, and recent chat messages.
+ */
+export async function extractOrgsFromWorld() {
+  const w = getWorld();
+  if (!w) throw Error('世界状态未就绪');
+  const scope = scanCharacters();
+  const cards = scope.cards || [];
+  const wbSnippets = [];
+  const cardSnippets = [];
+  for (const c of cards.slice(0, 4)) {
+    const desc = [c.description, c.scenario, c.systemPrompt].filter(Boolean).join('\n').slice(0, 2600);
+    if (desc) cardSnippets.push(`【角色/世界卡：${c.name}】\n${desc}`);
+    const recentCtxText = chatMessages().filter(m => !m.hidden).slice(-8).map(m => `${m.name}: ${String(m.text || '').slice(-380)}`).join('\n');
+    const knownNames = (w.entities || []).map(x => x.name).filter(Boolean).slice(0, 40);
+    const entries = selectRelevantLoreEntries(c.worldbook?.entries || [], {
+      contextText: recentCtxText,
+      knownNames,
+      mode: 'org',
+      maxEntries: 16,
+      maxTotalChars: 4400,
+      perEntryMaxChars: 380,
+      broad: false,
+    });
+    for (const e of entries) {
+      wbSnippets.push(`[${e.name || '词条'}] ${e.content}`);
+    }
+  }
+  const chatSnippets = chatMessages().filter(m => !m.hidden).slice(-8).map(m => `${m.name}: ${String(m.text || '').slice(-380)}`);
+  const existing = new Set((w.entities || []).map(e => String(e.name || '').trim().toLowerCase()));
+
+  const sys = `你是 ORIGIN 的「世界组织、地点与资源分类提取器」。请严格区分五类，并严格执行黑名单过滤：
+- organization（组织/机构）：有明确成员边界、管理架构或具体职能、能作为一个实体采取行动的机构（如：治安分局/警局、公司、医院、学校、商会、宗门、大学橄榄球队、兄弟会、社团、帮派）。
+- faction（势力/阵营）：在剧情中围绕共同利益/权力/冲突对抗结成、有核心首领或明确派系立场的阵营（如：长老派、反抗军、皇室党、地下联盟）。纯社团/公司/执法机构请标 organization，不要标 faction。
+- nation（国家/政权）：国家、城邦、政府、王国。
+- location（地点/场所）：山峰、城市、坊市、校园、建筑、店铺、遗迹（纯地理场所）。
+- resource（物品/资源）：灵石、货币、符箓、法宝、武器、关键道具或材料（纯物品/资源）。
+
+【绝对禁止提取（必须过滤掉）】：
+1. 互联网平台、网站、App、社交媒体或论坛（例如 OnlyFans、X、Twitter、Reddit、TikTok、4chan、Instagram、Discord、YouTube、微信、B站、微博、知乎 等）。
+2. 政治口号、意识形态标签、社会运动、亚文化标签或网络热词（例如 MAGA、DEI、LGBTQ+、反移民、女权 等）——除非世界书明确把它写成有首领与成员的秘密结社。
+3. 普通个人 NPC 或作品标题。
+
+最多返回 12 个真正符合定义的条目。
+只输出单个合法 JSON 对象：
+{"entities":[{"name":"","kind":"organization|faction|nation|location|resource","owner":"","function":"","goal":"","location":"","doing":"","note":""}]}
+说明：当 kind 为 resource（物品/资源）时，请务必尽量填写 owner（当前拥有者/所属角色或势力，未知留空）与 function（具体功能、用途或价值）。`;
+  const userText = [
+    cardSnippets.join('\n\n'),
+    wbSnippets.length ? `【世界书词条】\n${wbSnippets.join('\n').slice(0, 7000)}` : '',
+    chatSnippets.length ? `【近期对话】\n${chatSnippets.join('\n').slice(0, 2400)}` : '',
+  ].filter(Boolean).join('\n\n');
+
+  if (!userText.trim()) throw Error('当前没有可提取的世界卡、世界书或对话内容');
+
+  const out = await callModel('extract-orgs', [
+    { role: 'system', content: sys },
+    { role: 'user', content: userText },
+  ], { temperature: 0.2, maxTokens: 3200, target: 'extract-orgs' });
+
+  const allowedKinds = ['organization', 'faction', 'nation', 'location', 'resource'];
+  const items = Array.isArray(out.entities) ? out.entities : [];
+  let added = 0;
+  let orgsAdded = 0;
+  let locsAdded = 0;
+  let resAdded = 0;
+  for (const it of items) {
+    const name = clean(it?.name, 80);
+    if (!name || existing.has(name.toLowerCase())) continue;
+    // Reject social platforms, websites, apps, political slogans/ideological labels misclassified as org/faction
+    if ((kind === 'organization' || kind === 'faction') && /^(onlyfans|4chan|reddit|twitter|x|tiktok|instagram|facebook|youtube|discord|telegram|wechat|bilibili|weibo|zhihu|twitch|patreons?|maga|dei|lgbtq\+?|blm|woke|antifa)$/i.test(name.replace(/\s+/g, ''))) continue;
+    if ((kind === 'organization' || kind === 'faction') && /(onlyfans|4chan|twitter|reddit|tiktok|instagram|facebook|youtube|discord|网络平台|社交平台|匿名论坛|社交媒体|口号标签|\bapp\b)/i.test(name)) continue;
+    const kind = allowedKinds.includes(it.kind) ? it.kind : 'organization';
+    existing.add(name.toLowerCase());
+    const defaultDoing = kind === 'location' ? '地点场景' : kind === 'resource' ? '世界资源' : '运转中';
+    w.entities.push({
+      id: uid('ent'),
+      name,
+      kind,
+      status: 'active',
+      importance: 'supporting',
+      stagnantTicks: 0,
+      identity: { tavernRole: isOrgEntity({ kind }) ? 'world_org' : kind, storyRole: kindLabel(kind), worldRole: kind, realityStatus: 'confirmed', confidence: 80 },
+      state: { location: clean(it.location, 80), doing: clean(it.doing || defaultDoing, 120), mood: '稳定', publicGoal: clean(it.goal, 200), privateGoal: '', goal: clean(it.goal, 200), nextStep: '' },
+      profile: { description: clean(it.note || it.goal || '', 400), owner: clean(it.owner || '', 80), itemFunction: clean(it.function || '', 240), extractOrigin: 'worldbook' },
+      relationships: [],
+      knowledge: [],
+      commitments: [],
+      timeline: [],
+      manualLocks: {},
+      source: { type: 'worldbook', scopeKey: scope.scopeKey || '', managedBy: 'origin-org-sync' },
+      provenance: { created: 'worldbook-org-extract', at: now(), updated: now() },
+    });
+    added += 1;
+    if (isOrgEntity({ kind })) orgsAdded += 1;
+    else if (kind === 'location') locsAdded += 1;
+    else if (kind === 'resource') resAdded += 1;
+  }
+  if (added > 0) {
+    audit(w, 'orgs-extracted', `自动提取：组织 ${orgsAdded} / 地点 ${locsAdded} / 资源 ${resAdded}`);
+    await saveWorld();
+  }
+  return {
+    added,
+    orgsAdded,
+    locsAdded,
+    resAdded,
+    totalOrgs: w.entities.filter(isOrgEntity).length,
+    totalLocs: w.entities.filter(isLocationEntity).length,
+    totalRes: w.entities.filter(isResourceEntity).length,
+    total: w.entities.filter(isOrgEntity).length,
+  };
+}
+
+export async function simulateWorld({ force = false } = {}) {
+  return reasonModules(['people', 'orgs', 'plans', 'events', 'cognition'], { force, joint: true });
+}
+
+export async function simulateSingleEntity(entityId) {
+  const w = getWorld();
+  const target = (w?.entities || []).find(e => e.id === entityId);
+  if (!target) throw Error('找不到目标条目');
+  if (isPlayerEntity(target, w)) {
+    throw Error('玩家主角由你亲自扮演，无需后台推理');
+  }
+  if (isOrgEntity(target)) {
+    return reasonModules(['orgs'], { force: true, joint: false, targetEntityId: entityId });
+  }
+  return reasonModules(['people'], { force: true, joint: false, targetEntityId: entityId });
+}
+
+export function setEntityStatus(id, status) {
+  const w = getWorld();
+  const e = w.entities.find(x => x.id === id);
+  if (!e) throw Error('实体不存在');
+  if (!['active', 'sleeping', 'dead'].includes(status)) throw Error('状态不合法');
+  e.status = status;
+  e.manualLocks ||= {};
+  e.manualLocks.status = { at: now(), value: status };
+  audit(w, 'entity-status', `${e.name} → ${status}`);
+  return saveWorld();
+}
+
+export function handleBranchChange(kind, floor) {
+  const w = getWorld();
+  if (!w) return { rolledBack: false, prunedLogs: 0 };
+  const msgs = chatMessages();
+  const targetFloor = typeof floor === 'number' ? floor : Math.max(0, msgs.length - 1);
+  const msg = msgs[targetFloor];
+  const curSwipe = Number(msg?.swipe ?? 0);
+
+  // Determine whether NPC backstage logs exist for the discarded branch (even if w.tick did not increment!)
+  const isStaleLog = (l) => {
+    const lf = Number(l?.endFloor);
+    if (!Number.isFinite(lf)) return false;
+    if (kind === 'delete') return lf > targetFloor;
+    if (kind === 'swipe') return lf > targetFloor || (lf === targetFloor && Number(l?.endSwipe ?? -1) !== curSwipe);
+    if (kind === 'edit') return lf > targetFloor || (lf === targetFloor && l?.endFloor === targetFloor);
+    return false;
+  };
+  const hasStaleLogs = Array.isArray(w.npcTheaterLogs) && w.npcTheaterLogs.some(isStaleLog);
+
+  const hit = findCheckpointForMessage(w, {
+    floor: targetFloor,
+    swipe: curSwipe,
+    textHash: msg?.textHash || '',
+  });
+  let rolledBack = false;
+  let cpFloor = targetFloor;
+  let cpTick = w.tick;
+  let match = '';
+  if (hit) {
+    const shouldRollback = hit.match === 'exact'
+      || hit.checkpoint.floor < w.checkpoints.at(-1)?.floor
+      || kind === 'delete'
+      || kind === 'swipe';
+    if (shouldRollback && (hit.checkpoint.tick !== w.tick || hit.match === 'exact' || hasStaleLogs)) {
+      restoreCheckpoint(w, hit.checkpoint.id, `酒馆 ${kind} 自动对齐`);
+      rolledBack = true;
+      cpFloor = hit.checkpoint.floor;
+      cpTick = hit.checkpoint.tick;
+      match = hit.match;
+    }
+  }
+
+  // Always prune any remaining stale NPC backstage logs for the discarded reply/floor
+  let prunedLogs = 0;
+  if (Array.isArray(w.npcTheaterLogs) && w.npcTheaterLogs.length) {
+    const before = w.npcTheaterLogs.length;
+    w.npcTheaterLogs = w.npcTheaterLogs.filter(l => !isStaleLog(l));
+    prunedLogs = before - w.npcTheaterLogs.length;
+    if (prunedLogs > 0) {
+      audit(w, 'branch-prune', `酒馆 ${kind}：清理过期 NPC 幕后记录 ${prunedLogs} 条（楼层 >= ${targetFloor}）`);
+    }
+  }
+
+  return { rolledBack, prunedLogs, floor: cpFloor, tick: cpTick, match };
+}
+
+export function exportWorld() {
+  const w = getWorld();
+  const b = new Blob([JSON.stringify(w, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(b);
+  a.download = `ORIGIN-${w.version}-${Date.now()}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+export async function importWorld(file) {
+  const parsed = JSON.parse(await file.text());
+  if (!parsed || !Array.isArray(parsed.entities)) throw Error('无效的 ORIGIN 数据文件');
+  const w = getWorld();
+  snapshot(w, '导入 JSON 前自动备份');
+  const normalized = normalizeWorld(parsed);
+  normalized.snapshots = w.snapshots;
+  Object.assign(w, normalized);
+  audit(w, 'import', `导入世界数据：${w.entities.length} 个实体，tick ${w.tick}`);
+  await saveWorld();
+  return true;
+}
