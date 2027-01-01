@@ -1,0 +1,11 @@
+{
+  "name": "origin-sillytavern-extension",
+  "version": "4.5.20",
+  "private": true,
+  "type": "module",
+  "description": "ORIGIN · 独立世界模拟引擎（SillyTavern 原生 ESM 扩展）",
+  "scripts": {
+    "test": "node tests/run-all.mjs"
+  },
+  "license": "MIT"
+}
